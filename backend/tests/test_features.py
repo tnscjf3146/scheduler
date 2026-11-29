@@ -918,3 +918,16 @@ def test_cards_are_checked_then_shown_with_real_values(client, tmp_path):
     asking.join(5)
     assert json.loads(replies[0]["content"][0]["text"]) == {"answer": "옮기기"}
     assert [e["answer"] for e in chat.history(agent["id"]) if e["kind"] == "question"] == ["옮기기"]
+
+
+def test_new_mail_is_pushed_to_the_widget(client, tmp_path, monkeypatch):
+    from app import mail
+
+    _seed_mail(tmp_path)
+    monkeypatch.setattr(mail.keyring, "get_password", lambda *a: "pw")
+    monkeypatch.setattr(mail, "_imap", lambda *a: FakeImap([], {1: ("", RAW), 2: ("", RAW)}))
+    with client.websocket_connect("/api/mail/events") as ws:
+        mail.sync_once()  # fetches only: the summary waits on its own thread, not in front of the next fetch
+        assert ws.receive_text() == "changed"
+    listed = client.get("/api/mail/messages").json()
+    assert len(listed) == 2 and {m["status"] for m in listed} == {"pending", "ready"}

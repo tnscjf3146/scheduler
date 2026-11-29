@@ -34,8 +34,23 @@ export function MailReview({
 
   useEffect(() => {
     load()
-    const timer = setInterval(load, 10_000)
-    return () => clearInterval(timer)
+    // The server says when the list changed (a mail arrived, got summarized...): reload right then.
+    // The slow timer only covers a dropped connection.
+    let socket: WebSocket | null = null
+    let disposed = false
+    const connect = () => {
+      socket = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/mail/events`)
+      socket.onmessage = load
+      socket.onopen = load // catch up on whatever changed while disconnected
+      socket.onclose = () => disposed || setTimeout(() => disposed || connect(), 5_000)
+    }
+    connect()
+    const timer = setInterval(load, 60_000)
+    return () => {
+      disposed = true
+      socket?.close()
+      clearInterval(timer)
+    }
   }, [])
 
   const tab = (wantAll: boolean, label: string) => (

@@ -97,7 +97,7 @@ const EmptySeal = ({ children }: { children: ReactNode }) => (
 function Paper({ doc, decisionCell, opinion }: { doc: Approval; decisionCell: ReactNode; opinion: ReactNode }) {
   const words = WORDS[doc.kind]
   const th = 'w-28 border border-neutral-400 bg-neutral-100 px-3 py-2.5 text-center align-middle text-[13px] font-semibold'
-  const td = 'border border-neutral-400 px-4 py-3 align-top text-[14px] leading-7'
+  const td = 'border border-neutral-400 px-4 py-3 align-top text-[14px] leading-7 [overflow-wrap:anywhere]' // long paths and links wrap inside the cell
   const none = <span className="text-neutral-400">(없음)</span>
   return (
     <article className="mx-auto flex w-full max-w-[900px] flex-col gap-6 bg-white px-14 py-12 shadow-[0_2px_14px_rgba(0,0,0,0.12)]">

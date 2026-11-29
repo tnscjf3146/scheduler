@@ -1,6 +1,7 @@
 """Mail review: IMAP accounts are watched with IDLE (polled each minute as a fallback), new mail is summarized by a tool-less Claude Code run, replies go out by SMTP
 only when I press send."""
 
+import asyncio
 import base64
 import email
 import email.policy
@@ -22,14 +23,14 @@ from pathlib import Path
 
 import keyring
 from PIL import Image
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 
 from . import db, sessions
 
 router = APIRouter(prefix="/api/mail", tags=["mail"])
 KEYRING_SERVICE = "Scheduler mail"
-POLL_SECONDS = 60  # fallback check; accounts whose server supports IMAP IDLE are woken as soon as mail arrives
+POLL_SECONDS = 30  # how often servers without IMAP IDLE (Naver) are checked; IDLE accounts are woken as mail arrives
 IDLE_SECONDS = 25 * 60  # servers drop an idle connection after ~30 min (RFC 2177), so re-issue IDLE before that
 FIRST_SYNC_COUNT = 10  # on a new account, only the latest few mails are imported (each one is a Claude run)
 
@@ -210,10 +211,41 @@ def summarize(mail: dict) -> dict:
 
 _wake = threading.Event()
 _sync_lock = threading.Lock()
+# Summaries run on their own thread: each is a Claude run of 10-30 s, and fetching must not wait behind them.
+_summary_wake = threading.Event()
 
 
 def sync_now() -> None:
     _wake.set()
+
+
+# Open mail widgets (WebSocket /api/mail/events), told the moment the list changes so they reload at once.
+_listeners: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = []
+_listeners_lock = threading.Lock()
+
+
+def notify() -> None:
+    with _listeners_lock:
+        for loop, queue in _listeners:
+            loop.call_soon_threadsafe(queue.put_nowait, "changed")
+
+
+@router.websocket("/events")
+async def events(ws: WebSocket):
+    """Sends "changed" whenever mails arrive, get summarized, or change in the mailbox. The widget then reloads."""
+    await ws.accept()
+    queue: asyncio.Queue = asyncio.Queue()
+    entry = (asyncio.get_running_loop(), queue)
+    with _listeners_lock:
+        _listeners.append(entry)
+    try:
+        while True:
+            await ws.send_text(await queue.get())
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+    finally:
+        with _listeners_lock:
+            _listeners.remove(entry)
 
 
 def _fetch_new(account: dict) -> None:
@@ -238,6 +270,7 @@ def _fetch_new(account: dict) -> None:
                     (db.new_id(), account["id"], uid, mail["message_id"], mail["sender"], mail["subject"],
                      mail["received_at"], mail["body"], mail["html"], db.now() if rb"\Seen" in head else None),
                 )
+            notify()  # in the list right away, as "요약 중"
         if uids:
             with db.connect() as c:
                 c.execute("UPDATE mail_accounts SET last_uid = ? WHERE id = ?", (max(uids), account["id"]))
@@ -284,6 +317,14 @@ def _summarize_pending() -> None:
             conn.execute(
                 "UPDATE mails SET status = ?, summary_title = ?, summary = ?, reply_draft = ? WHERE id = ?", values
             )
+        notify()
+
+
+def _summarize_forever(stop: threading.Event) -> None:
+    while not stop.is_set():
+        _summary_wake.wait(POLL_SECONDS)  # woken by each sync; the timeout picks up anything left over
+        _summary_wake.clear()
+        _summarize_pending()
 
 
 def sync_once() -> None:
@@ -295,10 +336,12 @@ def sync_once() -> None:
                 _fetch_new(account)
             except Exception:  # noqa: BLE001 - one broken account must not stop the others
                 pass
-        _summarize_pending()
+    notify()  # read flags or mails moved elsewhere may have changed too
+    _summary_wake.set()
 
 
 def run_forever(stop: threading.Event) -> None:
+    threading.Thread(target=_summarize_forever, args=(stop,), daemon=True).start()
     while not stop.is_set():
         _start_idle_watchers()
         sync_once()
